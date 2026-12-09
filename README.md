@@ -34,7 +34,8 @@ no compile-time dependency on the host; inject `:olympus/roster-fn` to replace i
 `:olympus/register-presenter!` `(fn [id target])`, `:olympus/unregister-presenter!`
 `(fn [id])`, `:olympus/state`, `:olympus/model`, `:olympus/panels`,
 `:olympus/presenters`, `:olympus/refresh!`, `:olympus/focus!` `(fn [agent-id])`,
-`:olympus/next-tab!`, `:olympus/prev-tab!`. A target is `(fn [ops])`; a throw
+`:olympus/next-tab!`, `:olympus/prev-tab!`, `:olympus/follow!` `(fn [agent-id])`,
+`:olympus/unfollow!`, `:olympus/say!` `(fn [{:agent-id :text :from}])`. A target is `(fn [ops])`; a throw
 marks that presenter degraded and it is retried on the next refresh.
 
 `:olympus/register-lens!` `(fn [id lens])`, `:olympus/unregister-lens!` `(fn [id])`,
@@ -54,6 +55,8 @@ The grid is always painted; the tool is how a caller *asks*.
 | `watch` | zooms the panels into one agent **and** answers its activity, in one call |
 | `unwatch` | closes the zoom, and the transcript with it |
 | `close-transcript` | closes the transcript panel on its own |
+| `follow` | paints one agent's loop live in `olympus/flow` as it runs |
+| `unfollow` | stops following and closes `olympus/flow` |
 | `next-tab` / `prev-tab` | moves the grid |
 | `refresh` | re-polls the roster now |
 | `panels` | what the vessel is currently showing |
@@ -63,6 +66,46 @@ needle refuses and lists the ids rather than guessing. The tool moves the
 observer's own viewport and nothing else — it can neither steer nor stop an
 agent. Its viewport operations are the same map the hooks are built from, so
 the two surfaces cannot drift.
+
+The one write is a second tool, so least privilege stays expressible: a
+harness that mounts only `olympus` cannot speak.
+
+| tool | command | does |
+|---|---|---|
+| `olympus-say` | `say` (`agent`, `message`) | queues `message` for the agent's running loop, marked as from a human; answers `{:sent? true}` or `{:sent? false :reason ...}` |
+
+## Watching the loop live and speaking to it
+
+`transcript` is pulled: asked once, painted once. `follow` is pushed. hive-agent
+publishes every fact of a running loop through `hive-agent.flow` (turn started,
+model asked, model answered with its text and the tools it chose, each tool
+call with its redacted arguments, each result, each incoming message, the
+outcome), and `hive-olympus.flow/live-flow-port` subscribes to it, resolved at
+call time exactly like the transcript store: no compile-time dependency, and an
+`{:error ...}` answer, painted in the panel, while hive-agent is absent. Inject
+`:olympus/flow-port` (`{:subscribe! :unsubscribe! :recent :say!}`) to replace it.
+
+`follow` seeds `olympus/flow` from the agent's recent ring, so a loop joined
+mid-run is not empty, then appends what the loop pushes. The panel reads top to
+bottom, newest at the bottom: a heading per turn, the model's text, each tool
+call as fields with its result under it (a failed call in warning tone), each
+incoming message with its origin (human, coordinator), the outcome last. One
+agent is followed at a time; focusing another agent while following moves the
+follow with it. The list is bounded (`:olympus/flow-max-events`, default 200)
+and says how many events it dropped. A burst of loop facts is one repaint
+(`:olympus/flow-debounce-ms`, default 250), and the repaint renders the panels
+without re-polling the roster; the presenter delta sends only the panels that
+changed.
+
+`olympus-say` resolves the agent like every other command, follows it so the
+reply is on screen, calls the port's `say!`, and paints the message at once,
+marked as waiting for the loop until the loop's own `:message-in` replaces it.
+A refusal (unknown agent, not running, blank message, hive-agent absent) is
+answered and painted. The message is queued and injected at the loop's next
+turn boundary; it grants nothing and answers no pending question.
+
+Hooks: `:olympus/follow!` `(fn [agent-id])`, `:olympus/unfollow!` `(fn [])`,
+`:olympus/say!` `(fn [{:agent-id :text :from}])`.
 
 ## Reading the exchanges: the transcript port
 

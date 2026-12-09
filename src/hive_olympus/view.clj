@@ -236,6 +236,143 @@
 
 (m/=> focus-panel [:=> [:cat s/GridModel s/LensSections] [:maybe s/ShowPanel]])
 
+(def flow-panel-id
+  "Panel id of the live loop of the followed agent."
+  "olympus/flow")
+
+(def flow-max-text
+  "Longest model text or tool result one flow block carries. hive-agent
+   already clips; this bounds the panel whatever the source sent."
+  1200)
+
+(def flow-max-args
+  "Longest rendering of one tool call's (already redacted) arguments."
+  300)
+
+(defn clip-text
+  "S trimmed and cut to N characters, with an ellipsis when cut; nil when
+   blank."
+  [s n]
+  (let [s (some-> s str str/trim)]
+    (when-not (str/blank? s)
+      (if (> (count s) n) (str (subs s 0 n) "…") s))))
+
+(defn- label
+  "X as a plain word: a keyword by its name, anything else by `str`."
+  [x]
+  (if (keyword? x) (name x) (str x)))
+
+(defn- args-text
+  "ARGS of a tool call as one clipped line. hive-agent already redacts and
+   serializes them (a string); a map is shown as EDN so a stub port is
+   readable too."
+  [args]
+  (when (some? args)
+    (clip-text (if (string? args) args (pr-str args)) flow-max-args)))
+
+(defn- clipped-note
+  "A muted line admitting that TEXT stands for FULL characters, or nil."
+  [text full]
+  (when (and text (number? full) (> full (count text)))
+    {:block/type :para :tone :muted
+     :text (str "clipped here; " full " characters in full")}))
+
+(def outcome-tone
+  "Tone of a loop outcome by its status name."
+  {"completed" :success "success" :success "done" :success "ok" :success
+   "error" :error "failed" :error "failure" :error
+   "cancelled" :warn "canceled" :warn "interrupted" :warn "truncated" :warn
+   "timeout" :warn "time-budget" :warn "turn-budget" :warn})
+
+(defn- event-blocks
+  "One FlowEvent as blocks. A turn's own start is its heading, so it adds
+   nothing here; a kind this view does not know is shown by its name rather
+   than dropped."
+  [{:flow/keys [kind text chars tool tools args error? from status pending?]}]
+  (case kind
+    :turn-started []
+
+    :llm-request [{:block/type :para :tone :muted :text "asking the model"}]
+
+    :llm-response
+    (let [t (clip-text text flow-max-text)]
+      (cond-> []
+        t (conj {:block/type :para :text t})
+        t (into (keep identity [(clipped-note t chars)]))
+        (seq tools) (conj {:block/type :para :tone :muted
+                           :text (str "calls " (str/join ", " (map label tools)))})
+        (and (nil? t) (empty? tools)) (conj {:block/type :para :tone :muted
+                                             :text "the model answered nothing"})))
+
+    :tool-requested
+    [{:block/type :fields
+      :fields (cond-> [["tool" (or (some-> tool label) "?")]]
+                (args-text args) (conj ["args" (args-text args)]))}]
+
+    :tool-completed
+    (let [t (clip-text text flow-max-text)
+          name (or (some-> tool label) "tool")]
+      (cond-> [{:block/type :para
+                :tone (if error? :warn :muted)
+                :text (str name (if error? " failed" " answered")
+                           (when (number? chars) (str ", " chars " characters")))}]
+        t (conj {:block/type :code :text t})))
+
+    :message-in
+    [{:block/type :para
+      :tone :info
+      :text (str "message from " (label (or from "?")) ": " (or (clip-text text flow-max-text) "")
+                 (when pending? "  (sent, waiting for the loop)"))}]
+
+    :outcome
+    (let [st (label (or status "finished"))]
+      [{:block/type :para
+        :tone (get outcome-tone st :info)
+        :text (str "outcome: " st)}])
+
+    [{:block/type :para :tone :muted :text (str (label kind) " event")}]))
+
+(defn- turn-heading
+  [turn]
+  {:block/type :heading :level 2 :text (if turn (str "turn " turn) "before the first turn")})
+
+(defn flow-blocks
+  "EVENTS, oldest first, as blocks: newest at the bottom, a heading each
+   time the turn changes, each event under the turn it happened in."
+  [events]
+  (loop [[e & more :as es] (seq events) current ::none out []]
+    (if-not es
+      out
+      (let [turn (:flow/turn e)
+            out (if (= turn current) out (conj out (turn-heading turn)))]
+        (recur more turn (into out (event-blocks e)))))))
+
+(defn flow-panel
+  "The `:ui/show-panel` following one agent's loop as it runs, from FLOW
+   (the followed agent, its bounded events, what was dropped, the last port
+   error and notice). An error is painted: an observer who asked to follow
+   and sees nothing must see why. nil when nothing is followed."
+  [{:keys [agent-id events dropped error notice] :as flow}]
+  (when flow
+    {:op :ui/show-panel
+     :panel/id flow-panel-id
+     :doc {:doc/title (str "Olympus  flow  " agent-id)
+           :doc/blocks
+           (-> [{:block/type :heading :level 1 :text (str "Live loop  " agent-id)}]
+               (cond->
+                 error (conj {:block/type :para :tone :error :text error})
+                 (and dropped (pos? dropped))
+                 (conj {:block/type :para :tone :muted
+                        :text (str dropped " earlier events dropped to stay in bound")})
+                 (and (empty? events) (not error))
+                 (conj {:block/type :para :tone :muted
+                        :text "no loop events yet; they appear here as the agent runs"}))
+               (into (flow-blocks events))
+               (cond-> notice (conj {:block/type :para :tone :warn :text notice})))}}))
+
+(m/=> flow-blocks [:=> [:cat [:sequential s/FlowEvent]] [:vector s/Block]])
+(m/=> flow-panel [:=> [:cat [:maybe s/Flow]] [:maybe s/ShowPanel]])
+
 (defn delta
   "Ops that move a vessel showing PREVIOUS (a panels vector, nil when nothing
    was delivered) to CURRENT: a :ui/close-panel per panel id that vanished,
