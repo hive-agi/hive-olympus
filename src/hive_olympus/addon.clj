@@ -22,7 +22,10 @@
      :olympus/prev-tab!              (fn []) -> OlympusState
      :olympus/follow!                (fn [agent-id]) -> follow answer (paints olympus/flow)
      :olympus/unfollow!              (fn []) -> closes olympus/flow
-     :olympus/say!                   (fn [{:agent-id :text :from}]) -> {:sent? ...}
+     :olympus/say!                   (fn [{:agent-id :text :origin :allow-cross-project?}]) -> {:sent? ...}
+                                     ORIGIN is stamped by the vessel layer
+                                     (the operator path is :human), never read
+                                     from caller text.
 
    Flow config:
      :olympus/flow-port        map of {:subscribe! :unsubscribe! :recent :say!},
@@ -34,6 +37,8 @@
             [hive-addon.protocol :as addon]
             [hive-olympus.flow :as flow]
             [hive-olympus.model :as model]
+            [hive-olympus.origin :as origin]
+            [hive-spi.log.ports :as log]
             [hive-olympus.presenter :as presenter]
             [hive-olympus.roster :as roster]
             [hive-olympus.view :as view]
@@ -205,14 +210,31 @@
                    (update s :flow f)
                    s))))
 
+(defn- append-flow-event!
+  "Append EVENT to the follow of generation GEN when it is still the current
+   one and the event belongs to the followed agent. Answers true only when
+   the follow actually changed, so a foreign agent's event costs no repaint
+   (M5). Never takes the state lock."
+  [state gen event]
+  (let [changed? (volatile! false)]
+    (swap! state (fn [s]
+                   (if (and (= :active (:lifecycle s)) (= gen (get-in s [:flow :gen])))
+                     (let [f (:flow s)
+                           f' (flow/append f event)]
+                       (when (not= f f') (vreset! changed? true))
+                       (assoc s :flow f'))
+                     s)))
+    @changed?))
+
 (defn- on-flow-event!
   "The subscriber handed to the flow port for the follow of generation GEN.
    It never throws into the loop and never takes the state lock: it records
-   the event and asks for a coalesced repaint."
+   the event and, only when the follow changed, asks for a coalesced repaint
+   (M5)."
   [state gen event]
   (try
-    (update-flow! state gen #(flow/append % event))
-    (request-flow-repaint! state)
+    (when (append-flow-event! state gen event)
+      (request-flow-repaint! state))
     (catch Throwable _ nil))
   nil)
 
@@ -282,38 +304,96 @@
     (cond-> {:unfollowed was :panel view/flow-panel-id :closed? true}
       (:error answer) (assoc :error (:error answer)))))
 
+(defn- roster-project
+  "The project the roster places AGENT-ID in, or nil when the roster does not
+   place it. Read from the last observed roster, so it needs no extra call."
+  [state agent-id]
+  (some (fn [a] (when (= agent-id (:agent/id a)) (:agent/project a)))
+        (:roster @state)))
+
+(defn- caller-project
+  "The project the roster places ORIGIN's principal in, or nil. Only an
+   :agent caller is scoped; a coordinator or a human is unscoped."
+  [state origin]
+  (when (= :agent (:origin/kind origin))
+    (roster-project state (:origin/principal origin))))
+
+(defn- audit-say!
+  "One audit line per say: who, to whom, how many characters, and the result.
+   Best-effort -- an audit that failed must never fail the say."
+  [origin agent-id chars result]
+  (try
+    (log/info "olympus-say"
+              {:origin (:origin/kind origin)
+               :principal (:origin/principal origin)
+               :target agent-id
+               :chars chars
+               :sent? (boolean (:sent? result))
+               :reason (:reason result)})
+    (catch Throwable _ nil))
+  nil)
+
 (defn- say!
-  "Send TEXT to AGENT-ID's running loop through the flow port, as FROM
-   (default human). The addressed agent becomes the followed one, so the
-   reply is on screen, and the sent message is painted at once, pending the
-   loop's own echo. A refusal is painted too and answered as {:sent? false}."
-  [state {:keys [agent-id text from]}]
-  (let [from (if (str/blank? (str from)) flow/default-from (str from))
-        text (some-> text str str/trim)]
+  "Send TEXT to AGENT-ID's running loop through the flow port, attributed to
+   ORIGIN, a structured {:origin/kind :human|:agent|:coordinator
+   :origin/principal str} STAMPED BY THE CALLER'S LAYER (the MCP handler reads
+   the host caller; the vessel layer names itself) and never read from caller
+   text. The addressed agent becomes the followed one, so the reply is on
+   screen, and the sent message is painted at once, pending the loop's own
+   echo. A refusal is painted too and answered as {:sent? false}.
+
+   Scope (H1e): the target must lie in the caller's project (an agent
+   principal) or the caller must be unscoped (a coordinator or a human);
+   ALLOW-CROSS-PROJECT? lifts that, and is honoured only for a :human origin,
+   so no agent can reach past its own project. One audit line per say."
+  [state {:keys [agent-id text origin allow-cross-project?]}]
+  (let [text (some-> text str str/trim)
+        chars (count (str text))
+        cross? (and allow-cross-project? (= :human (:origin/kind origin)))
+        refuse (fn [r] (audit-say! origin agent-id chars r) r)]
     (cond
-      (str/blank? (str agent-id)) {:sent? false :reason :no-agent :error "name an agent to speak to"}
-      (str/blank? text) {:sent? false :reason :blank-text :error "say what: the message is blank"}
+      (str/blank? (str agent-id))
+      (refuse {:sent? false :reason :no-agent :error "name an agent to speak to"})
+
+      (str/blank? text)
+      (refuse {:sent? false :reason :blank-text :error "say what: the message is blank"})
+
+      (not (origin/valid-origin? origin))
+      (refuse {:sent? false :reason :no-origin
+               :error "say needs a host-stamped origin; this caller carries none"})
+
+      (and (not cross?)
+           (not (origin/in-scope? (caller-project state origin)
+                                  (roster-project state agent-id))))
+      (refuse {:sent? false :reason :out-of-scope
+               :error (str "target " agent-id " is outside the caller's project; "
+                           "only a human may set :cross-project")})
+
       :else
       (do
         (when-not (= agent-id (get-in @state [:flow :agent-id]))
           (follow! state agent-id))
         (let [port (:flow-port @state)
+              ;; Read the generation BEFORE the send (L3): a concurrent focus
+              ;; that moves the follow mid-send bumps it, so the sent line is
+              ;; dropped rather than painted into another agent's panel.
+              gen (get-in @state [:flow :gen])
+              from (:origin/principal origin)
               at (System/currentTimeMillis)
               answer (if-let [missing (flow/port-error port :say!)]
                        {:sent? false :error missing}
-                       (try ((:say! port) {:agent-id agent-id :text text :from from})
+                       (try ((:say! port) {:agent-id agent-id :text text :origin origin})
                             (catch Throwable t {:sent? false :error (or (ex-message t) (str t))})))
               answer (if (and (map? answer) (contains? answer :sent?))
                        answer
-                       (assoc (if (map? answer) answer {}) :sent? false))
-              gen (get-in @state [:flow :gen])]
+                       (assoc (if (map? answer) answer {}) :sent? false))]
           (update-flow! state gen
                         (fn [f]
                           (if (:sent? answer)
                             (-> (flow/sent f text from at) (dissoc :notice))
                             (assoc f :notice (flow/refusal-text answer)))))
           (repaint! state)
-          (assoc answer :agent-id agent-id :from from :panel view/flow-panel-id))))))
+          (refuse (assoc answer :agent-id agent-id :from from :panel view/flow-panel-id)))))))
 
 (defn- daemon-factory []
   (reify ThreadFactory
@@ -500,7 +580,8 @@
   "The one write an observer may make: a message into an agent's running
    loop. Kept apart from `viewport-ops` so the read-only `olympus` tool can
    never reach it; the `olympus-say` tool and the :olympus/say! hook are
-   built from this map."
+   built from this map. MSG carries a host-stamped :origin, never a free
+   :from: a caller that names none is refused."
   [state]
   {:say! (fn [msg] (say! state msg))})
 

@@ -13,7 +13,8 @@
    observer observes. Speaking to an agent is `olympus-say`, a tool of its
    own, so a harness that mounts only `olympus` cannot speak."
   (:require [clojure.string :as str]
-            [hive-olympus.model :as model]))
+            [hive-olympus.model :as model]
+            [hive-olympus.origin :as origin]))
 
 (def default-activity-limit
   "How many log lines `activity` answers when the caller names no limit."
@@ -243,15 +244,24 @@
 (defn say-answer
   "Send MESSAGE to the agent of the core's roster NEEDLE names, through
    SPEAK's :say!. The agent is resolved like every other command, so an
-   ambiguous needle refuses before anything is sent. Answers {:sent? ...}."
-  [state speak {:keys [agent message from]}]
-  (let [{a :agent :as r} (resolve-agent (:roster @state) agent)]
+   ambiguous needle refuses before anything is sent. The origin is STAMPED
+   FROM THE HOST CALLER (never from a caller-supplied :from): a ling caller
+   is :agent, a coordinator session :coordinator, and this path is NEVER
+   :human. A caller the context cannot identify is refused with a named
+   error. CROSS-PROJECT? lifts the project scope, and is honoured only for a
+   :human origin (which this path never produces). Answers {:sent? ...}."
+  [state speak {:keys [agent message cross-project?]}]
+  (let [{a :agent :as r} (resolve-agent (:roster @state) agent)
+        origin (origin/current-caller-origin)]
     (cond
       (not a) (assoc r :sent? false :reason :unknown-agent)
       (not (present (some-> message str))) {:sent? false :reason :blank-text
                                             :error "say what: :message is blank"}
-      :else (assoc ((:say! speak) (cond-> {:agent-id (:agent/id a) :text (str message)}
-                                    (present from) (assoc :from from)))
+      (nil? origin) {:sent? false :reason :no-origin
+                     :error "say needs an identified caller; this tool call carries none"}
+      :else (assoc ((:say! speak) (cond-> {:agent-id (:agent/id a) :text (str message)
+                                           :origin origin}
+                                    cross-project? (assoc :allow-cross-project? true)))
                    :agent (agent-row a)))))
 
 (defn say-tool
@@ -263,16 +273,22 @@
   {:name "olympus-say"
    :description
    (str "Speak to a running agent: queue MESSAGE for its loop, injected as a user message at its next turn "
-        "boundary and marked as coming from a human. The message is painted at once in the olympus/flow panel, "
-        "which then follows that agent, so its reply is on screen. "
-        "Answers {:sent? true} or {:sent? false :reason ...} (unknown agent, not running, blank message).")
+        "boundary. The origin is stamped from the calling agent or coordinator session, never from the text, "
+        "so a ling is marked as an agent and can never pose as a human. The target must lie in the caller's "
+        "project; cross-project=true is honoured only for a human caller, so an agent cannot reach past its "
+        "own project. The message is painted at once in the olympus/flow panel, which then follows that agent, "
+        "so its reply is on screen. "
+        "Answers {:sent? true} or {:sent? false :reason ...} (unknown agent, not running, blank message, "
+        "no identified caller, out of scope).")
    :inputSchema
    {:type "object"
     :properties {"command" {:type "string" :enum ["say"]}
                  "agent" {:type "string"
                           :description "agent id or name; a unique substring is enough"}
                  "message" {:type "string"
-                            :description "what to tell the agent"}}
+                            :description "what to tell the agent"}
+                 "cross-project" {:type "boolean"
+                                  :description "reach an agent outside your project; honoured only for a human caller"}}
     :required ["command" "agent" "message"]}
    :handler
    (fn [params]
@@ -281,7 +297,8 @@
        (mcp-result
         (try
           (if (= "say" command)
-            (say-answer state speak {:agent (get* :agent) :message (get* :message)})
+            (say-answer state speak {:agent (get* :agent) :message (get* :message)
+                                     :cross-project? (get* :cross-project)})
             {:error (str "unknown command: " (pr-str command)) :commands ["say"]})
           (catch Throwable t
             {:sent? false :error (or (ex-message t) (str t))})))))})

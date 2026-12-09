@@ -195,16 +195,23 @@
 
 (def FlowKind
   "What happened in the loop. The kinds are hive-agent.flow's, restated
-   without depending on hive-agent."
-  [:enum :turn-started :llm-request :llm-response :tool-requested :tool-completed
-   :message-in :outcome])
+   without depending on hive-agent. OPEN on purpose: hive-agent may add a
+   kind, and an instrumented render must tolerate one rather than throw and
+   stop every panel (M6). The known kinds are the ones this view renders by
+   name; anything else is shown as a plain row."
+  [:or
+   [:enum :turn-started :llm-request :llm-response :tool-requested :tool-completed
+    :message-in :message-delivered :message-dropped :outcome]
+   :keyword])
 
 (def FlowEvent
-  "One loop fact of one agent, as hive-agent.flow pushes it. Open: a kind's
-   own fields ride beside the common ones, and the view reads only what it
-   knows. :flow/pending? marks a message Olympus sent and painted before the
-   loop echoed it."
-  [:map
+  "One loop fact of one agent, as hive-agent.flow pushes it. Open on purpose
+   (M6): a kind's own fields ride beside the common ones, the view reads only
+   what it knows, and a key hive-agent adds does not fail the schema.
+   :flow/pending? marks a message Olympus sent and painted before the loop
+   echoed it. :flow/successor-id names the run that continues a parked one
+   (M4)."
+  [:map {:closed false}
    [:flow/agent-id AgentId]
    [:flow/kind FlowKind]
    [:flow/run-id {:optional true} [:maybe :string]]
@@ -222,6 +229,7 @@
    [:flow/error? {:optional true} [:maybe :boolean]]
    [:flow/from {:optional true} [:maybe [:or :string :keyword]]]
    [:flow/status {:optional true} :any]
+   [:flow/successor-id {:optional true} [:maybe :string]]
    [:flow/pending? {:optional true} :boolean]])
 
 (def Flow
