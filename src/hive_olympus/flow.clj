@@ -14,7 +14,10 @@
      :subscribe!   (fn [key f]) -> {:subscribed? true} | {:error ..}
      :unsubscribe! (fn [key]) -> {:unsubscribed? true} | {:error ..}
      :recent       (fn [agent-id limit]) -> [FlowEvent] | {:error ..}
-     :say!         (fn [{:agent-id :text :from}]) -> {:sent? bool :reason kw?} | {:error ..}
+     :say!         (fn [{:agent-id :text :origin}]) -> {:sent? bool :reason kw?} | {:error ..}
+                    ORIGIN is {:origin/kind :human|:agent|:coordinator
+                    :origin/principal str}, stamped by the caller's layer;
+                    hive-agent refuses a call that names none.
 
    The follow state (`follow-state`, `append`, `seed`, `sent`) is pure, so the
    panel and its bound are tested against a stub port with no agent in the

@@ -278,17 +278,21 @@
      :text (str "clipped here; " full " characters in full")}))
 
 (def outcome-tone
-  "Tone of a loop outcome by its status name."
+  "Tone of a loop outcome by its status name. A name this map does not know
+   reads as :info rather than dropping the row, so a new hive-agent outcome
+   still shows."
   {"completed" :success "success" :success "done" :success "ok" :success
-   "error" :error "failed" :error "failure" :error
+   "error" :error "failed" :error "failure" :error "aborted" :error
+   "context-death" :error
    "cancelled" :warn "canceled" :warn "interrupted" :warn "truncated" :warn
-   "timeout" :warn "time-budget" :warn "turn-budget" :warn})
+   "timeout" :warn "time-budget" :warn "turn-budget" :warn "max-turns" :warn
+   "parked" :info "paused" :info})
 
 (defn- event-blocks
   "One FlowEvent as blocks. A turn's own start is its heading, so it adds
    nothing here; a kind this view does not know is shown by its name rather
    than dropped."
-  [{:flow/keys [kind text chars tool tools args error? from status pending?]}]
+  [{:flow/keys [kind text chars tool tools args error? from status pending? successor-id]}]
   (case kind
     :turn-started []
 
@@ -322,13 +326,24 @@
     [{:block/type :para
       :tone :info
       :text (str "message from " (label (or from "?")) ": " (or (clip-text text flow-max-text) "")
-                 (when pending? "  (sent, waiting for the loop)"))}]
+                 (if pending? "  (sent, waiting for the loop)" "  (queued)"))}]
+
+    :message-delivered
+    [{:block/type :para :tone :success
+      :text (str "message delivered: " (or (clip-text text flow-max-text) ""))}]
+
+    :message-dropped
+    [{:block/type :para :tone :warn
+      :text (str "message dropped (the run ended first): " (or (clip-text text flow-max-text) ""))}]
 
     :outcome
     (let [st (label (or status "finished"))]
-      [{:block/type :para
-        :tone (get outcome-tone st :info)
-        :text (str "outcome: " st)}])
+      (cond-> [{:block/type :para
+                :tone (get outcome-tone st :info)
+                :text (str "outcome: " st)}]
+        (not (str/blank? (str successor-id)))
+        (conj {:block/type :para :tone :info
+               :text (str "continues as " successor-id)})))
 
     [{:block/type :para :tone :muted :text (str (label kind) " event")}]))
 

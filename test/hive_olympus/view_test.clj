@@ -236,7 +236,7 @@
                    {:block/type :fields :fields [["tool" "bash"] ["args" "{:command \"make\", :token \"<redacted>\"}"]]}
                    {:block/type :para :tone :warn :text "bash failed, 6 characters"}
                    {:block/type :code :text "exit 2"}
-                   {:block/type :para :tone :info :text "message from coordinator: wrap up"}
+                   {:block/type :para :tone :info :text "message from coordinator: wrap up  (queued)"}
                    {:block/type :para :tone :success :text "outcome: completed"}]}}
            panel))
     (is (m/validate vs/ShowPanel panel) "no new primitive: every vessel already paints this")
