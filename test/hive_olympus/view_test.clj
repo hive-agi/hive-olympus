@@ -203,6 +203,78 @@
       (is (some #(= "no transcript recorded for this agent" (:text %)) blocks))
       (is (not-any? #(= :error (:tone %)) blocks)))))
 
+(def ^:private one-turn
+  "One full turn of a loop, as hive-agent.flow pushes it."
+  (let [e (fn [kind extra] (merge {:flow/agent-id "ling-1" :flow/run-id "r1" :flow/turn 1
+                                   :flow/at 1789900000000 :flow/kind kind}
+                                  extra))]
+    [(e :turn-started {})
+     (e :llm-request {})
+     (e :llm-response {:flow/text "reading the panel code" :flow/chars 22 :flow/tools ["read_file" "bash"]})
+     (e :tool-requested {:flow/tool "read_file" :flow/args {:path "src/a.clj"}})
+     (e :tool-completed {:flow/tool "read_file" :flow/chars 6 :flow/text "(ns a)" :flow/error? false})
+     (e :tool-requested {:flow/tool "bash" :flow/args {:command "make" :token "<redacted>"}})
+     (e :tool-completed {:flow/tool "bash" :flow/chars 6 :flow/text "exit 2" :flow/error? true})
+     (e :message-in {:flow/from "coordinator" :flow/text "wrap up"})
+     (e :outcome {:flow/status :completed})]))
+
+(deftest the-flow-panel-reads-one-turn-top-to-bottom
+  (is (nil? (view/flow-panel nil)) "nothing followed, nothing painted")
+  (let [panel (view/flow-panel {:agent-id "ling-1" :events one-turn :dropped 0})]
+    (is (= {:op :ui/show-panel
+            :panel/id "olympus/flow"
+            :doc {:doc/title "Olympus  flow  ling-1"
+                  :doc/blocks
+                  [{:block/type :heading :level 1 :text "Live loop  ling-1"}
+                   {:block/type :heading :level 2 :text "turn 1"}
+                   {:block/type :para :tone :muted :text "asking the model"}
+                   {:block/type :para :text "reading the panel code"}
+                   {:block/type :para :tone :muted :text "calls read_file, bash"}
+                   {:block/type :fields :fields [["tool" "read_file"] ["args" "{:path \"src/a.clj\"}"]]}
+                   {:block/type :para :tone :muted :text "read_file answered, 6 characters"}
+                   {:block/type :code :text "(ns a)"}
+                   {:block/type :fields :fields [["tool" "bash"] ["args" "{:command \"make\", :token \"<redacted>\"}"]]}
+                   {:block/type :para :tone :warn :text "bash failed, 6 characters"}
+                   {:block/type :code :text "exit 2"}
+                   {:block/type :para :tone :info :text "message from coordinator: wrap up"}
+                   {:block/type :para :tone :success :text "outcome: completed"}]}}
+           panel))
+    (is (m/validate vs/ShowPanel panel) "no new primitive: every vessel already paints this")
+    (is (m/validate s/ShowPanel panel)))
+  (testing "a heading each time the turn changes, newest at the bottom"
+    (let [blocks (view/flow-blocks [{:flow/agent-id "a" :flow/kind :turn-started :flow/turn 1}
+                                    {:flow/agent-id "a" :flow/kind :llm-response :flow/turn 1 :flow/text "one"}
+                                    {:flow/agent-id "a" :flow/kind :turn-started :flow/turn 2}
+                                    {:flow/agent-id "a" :flow/kind :llm-response :flow/turn 2 :flow/text "two"}])]
+      (is (= ["turn 1" "one" "turn 2" "two"] (mapv :text blocks)))))
+  (testing "long text is clipped, and says so"
+    (let [long-text (apply str (repeat 2000 "x"))
+          blocks (view/flow-blocks [{:flow/agent-id "a" :flow/kind :llm-response :flow/turn 1
+                                     :flow/text long-text :flow/chars 9000}])]
+      (is (= (inc view/flow-max-text) (count (:text (second blocks)))))
+      (is (some #(= "clipped here; 9000 characters in full" (:text %)) blocks))))
+  (testing "an error, an empty follow and a refusal all read on screen"
+    (let [texts (fn [flow] (mapv (juxt :tone :text) (get-in (view/flow-panel flow) [:doc :doc/blocks])))]
+      (is (some #{[:error "flow source unavailable"]}
+                (texts {:agent-id "a" :events [] :error "flow source unavailable"})))
+      (is (some #{[:muted "no loop events yet; they appear here as the agent runs"]}
+                (texts {:agent-id "a" :events []})))
+      (is (= [:warn "message not sent: not running"]
+             (last (texts {:agent-id "a" :events one-turn :notice "message not sent: not running"})))))))
+
+(hst/deftrifecta-from-schema flow-panel
+  hive-olympus.view/flow-panel
+  {:in s/Flow
+   :out s/ShowPanel
+   :rel (fn [flow out]
+          (and (= "olympus/flow" (:panel/id out))
+               (m/validate vs/ShowPanel out)
+               (str/ends-with? (get-in out [:doc :doc/title]) (:agent-id flow))))
+   :classify (fn [flow _] (if (seq (:events flow)) :events :empty))
+   :classify-domain #{:events :empty}
+   :classify-floor 2
+   :num-tests 60})
+
 (deftest status-tones
   (is (= {:idle :muted :working :info :blocked :warn :error :error :spawning :muted}
          view/status-tone))
