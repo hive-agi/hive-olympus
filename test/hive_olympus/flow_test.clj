@@ -96,7 +96,13 @@
            (select-keys (last (:events f)) [:flow/kind :flow/pending? :flow/turn :flow/from])))
     (let [echoed (flow/append f (ev "a" 5 :message-in {:flow/from "human" :flow/text "stop and report"}))]
       (is (= 2 (count (:events echoed))) "shown once, not twice")
-      (is (not (:flow/pending? (last (:events echoed))))))))
+      (is (not (:flow/pending? (last (:events echoed))))))
+    (testing "an echo the loop clipped still replaces the local copy"
+      (let [echoed (flow/append f (ev "a" 5 :message-in {:flow/from "human" :flow/text "stop and…"}))]
+        (is (= 2 (count (:events echoed))))))
+    (testing "another origin's message is a message of its own"
+      (let [other (flow/append f (ev "a" 5 :message-in {:flow/from "coordinator" :flow/text "stop and report"}))]
+        (is (= 3 (count (:events other))))))))
 
 (deftest a-refusal-reads-as-one-line
   (is (= "message not sent: not running" (flow/refusal-text {:sent? false :reason :not-running})))

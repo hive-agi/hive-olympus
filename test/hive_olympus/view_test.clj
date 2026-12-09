@@ -262,6 +262,38 @@
       (is (= [:warn "message not sent: not running"]
              (last (texts {:agent-id "a" :events one-turn :notice "message not sent: not running"})))))))
 
+(deftest the-flow-panel-reads-what-hive-agent-really-emits
+  ;; The shapes hive-agent.flow publishes: :flow/args is a redacted JSON
+  ;; string, :flow/thinking is optional, :flow/run-id is "unknown" when the
+  ;; run has none, and :llm-request may name a model and attempt.
+  (let [flow {:agent-id "ling-1"
+              :events [{:flow/kind :turn-started :flow/agent-id "ling-1"
+                        :flow/run-id "unknown" :flow/turn 1 :flow/at 1}
+                       {:flow/kind :llm-request :flow/agent-id "ling-1"
+                        :flow/run-id "unknown" :flow/turn 1 :flow/at 2
+                        :flow/model "claude-opus-4" :flow/attempt 1}
+                       {:flow/kind :llm-response :flow/agent-id "ling-1"
+                        :flow/run-id "unknown" :flow/turn 1 :flow/at 3
+                        :flow/text "reading" :flow/chars 7 :flow/tools ["read_file"]
+                        :flow/error? false :flow/thinking "the file is small"}
+                       {:flow/kind :tool-requested :flow/agent-id "ling-1"
+                        :flow/run-id "unknown" :flow/turn 1 :flow/at 4
+                        :flow/tool "read_file" :flow/args "{\"path\":\"<redacted>\"}"
+                        :flow/call-id "call-1"}
+                       {:flow/kind :outcome :flow/agent-id "ling-1"
+                        :flow/run-id "unknown" :flow/turn 1 :flow/at 5
+                        :flow/status :outcome/completed :flow/turns 1}]}
+        blocks (get-in (view/flow-panel flow) [:doc :doc/blocks])]
+    (is (some #(= ["tool" "read_file"] (first (:fields %))) blocks))
+    (is (some #(str/includes? (str (:fields %)) "<redacted>") blocks)
+        "hive-agent's redacted JSON arguments are shown as they arrive")
+    (is (some #(= {:block/type :para :tone :muted :text "calls read_file"} %) blocks))
+    (is (some #(= {:block/type :para :tone :success :text "outcome: completed"} %) blocks)
+        "a namespaced status reads as its plain word")
+    (is (some #(= {:block/type :para :tone :muted :text "asking the model"} %) blocks))
+    (is (some #(= {:block/type :para :text "reading"} %) blocks))
+    (is (m/validate s/Flow flow) "the published shape is the schema's")))
+
 (hst/deftrifecta-from-schema flow-panel
   hive-olympus.view/flow-panel
   {:in s/Flow

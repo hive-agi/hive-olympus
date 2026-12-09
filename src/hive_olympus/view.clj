@@ -263,7 +263,9 @@
   (if (keyword? x) (name x) (str x)))
 
 (defn- args-text
-  "ARGS of a tool call as one clipped line: a string as is, data as EDN."
+  "ARGS of a tool call as one clipped line. hive-agent already redacts and
+   serializes them (a string); a map is shown as EDN so a stub port is
+   readable too."
   [args]
   (when (some? args)
     (clip-text (if (string? args) args (pr-str args)) flow-max-args)))

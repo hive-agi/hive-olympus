@@ -167,6 +167,20 @@
        (some? (:agent-id flow))
        (= (:agent-id flow) (:flow/agent-id event))))
 
+(defn- same-text?
+  "Whether the loop's ECHOED text is SENT, allowing for the loop having
+   clipped a long message (a prefix, with or without a trailing ellipsis)."
+  [echoed sent]
+  (let [echoed (some-> echoed str str/trim)
+        sent (some-> sent str str/trim)]
+    (and (not (str/blank? echoed))
+         (not (str/blank? sent))
+         (or (= echoed sent)
+             (let [stem (str/replace echoed #"(…|\.\.\.)$" "")]
+               (and (< (count stem) (count sent))
+                    (pos? (count stem))
+                    (str/starts-with? sent stem)))))))
+
 (defn- echoes?
   "Whether a loop EVENT is the echo of PENDING, a message painted locally at
    send time: hive-agent emits a :message-in for every say!, so the local
@@ -174,7 +188,7 @@
   [event pending]
   (and (= :message-in (:flow/kind event))
        (:flow/pending? pending)
-       (= (:flow/text event) (:flow/text pending))
+       (same-text? (:flow/text event) (:flow/text pending))
        (= (str (or (:flow/from event) default-from))
           (str (or (:flow/from pending) default-from)))))
 
