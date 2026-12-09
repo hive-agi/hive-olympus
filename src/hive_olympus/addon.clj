@@ -19,9 +19,26 @@
      :olympus/refresh!               (fn []) -> presenter status map
      :olympus/focus!                 (fn [agent-id-or-nil]) -> OlympusState
      :olympus/next-tab!              (fn []) -> OlympusState
-     :olympus/prev-tab!              (fn []) -> OlympusState"
-  (:require [hive-addon.protocol :as addon]
+     :olympus/prev-tab!              (fn []) -> OlympusState
+     :olympus/follow!                (fn [agent-id]) -> follow answer (paints olympus/flow)
+     :olympus/unfollow!              (fn []) -> closes olympus/flow
+     :olympus/say!                   (fn [{:agent-id :text :origin :allow-cross-project?}]) -> {:sent? ...}
+                                     ORIGIN is stamped by the vessel layer
+                                     (the operator path is :human), never read
+                                     from caller text.
+
+   Flow config:
+     :olympus/flow-port        map of {:subscribe! :unsubscribe! :recent :say!},
+                               a 0-arity fn, or a symbol naming one (default:
+                               the live hive-agent.flow adapter)
+     :olympus/flow-max-events  events kept for the followed agent (default 200)
+     :olympus/flow-debounce-ms flow repaint coalescing window (default 250)"
+  (:require [clojure.string :as str]
+            [hive-addon.protocol :as addon]
+            [hive-olympus.flow :as flow]
             [hive-olympus.model :as model]
+            [hive-olympus.origin :as origin]
+            [hive-spi.log.ports :as log]
             [hive-olympus.presenter :as presenter]
             [hive-olympus.roster :as roster]
             [hive-olympus.view :as view]
@@ -59,6 +76,18 @@
       (string? p) ((requiring-resolve (symbol p)))
       :else (transcript/live-transcript-port))))
 
+(defn- flow-port-of
+  "The flow port from CONFIG: an explicit map of ops, a 0-arity fn, a symbol
+   or string naming one, or the live hive-agent.flow adapter."
+  [config]
+  (let [p (:olympus/flow-port config)]
+    (cond
+      (map? p) p
+      (fn? p) (p)
+      (symbol? p) ((requiring-resolve p))
+      (string? p) ((requiring-resolve (symbol p)))
+      :else (flow/live-flow-port))))
+
 (defn- refresh-renderers! [state]
   (let [{:keys [renderer-source registered-renderers seat panels]} @state
         current (if renderer-source @renderer-source {})]
@@ -75,10 +104,36 @@
         panels))
     (swap! state assoc :registered-renderers current)))
 
+(defn- render-locked!
+  "Render the panels from STATE's current observations and broadcast the
+   delta. Caller holds the state lock. A flow event repaints through this
+   alone: it must not cost a roster poll."
+  [state]
+  (let [{:keys [seat olympus operator-room lenses roster operator-snapshot operator-error
+                transcript flow]} @state
+        grid (model/grid-model roster @olympus)
+        sections (when-let [cell (model/focused-cell grid)]
+                   (lens/observe (if lenses @lenses {}) (:cell/agent cell)))
+        current (cond-> (view/panels grid)
+                  sections
+                  (conj (view/focus-panel grid sections))
+                  transcript
+                  (conj (view/transcript-panel transcript))
+                  flow
+                  (conj (view/flow-panel flow))
+                  operator-room
+                  (conj (operator/panel
+                         (cond-> (or operator-snapshot {:requests [] :events []})
+                           operator-error (update :unavailable (fnil conj []) :snapshot)))))]
+    (swap! state assoc :model grid :panels current :lens-sections sections)
+    (refresh-renderers! state)
+    (presenter/broadcast! seat current)
+    (presenter/status seat)))
+
 (defn- refresh-locked!
   "Refresh independent observations, render and broadcast. Caller holds the state lock."
   [state]
-  (let [{:keys [roster-fn seat olympus operator-room lenses]} @state]
+  (let [{:keys [roster-fn operator-room]} @state]
     (try
       (let [agents (vec (roster-fn))]
         (swap! state assoc :roster agents :roster-error nil))
@@ -89,23 +144,7 @@
         (swap! state assoc :operator-snapshot ((:snapshot operator-room)) :operator-error nil)
         (catch Throwable t
           (swap! state assoc :operator-error (or (ex-message t) (str t))))))
-    (let [{:keys [roster operator-snapshot operator-error transcript]} @state
-          grid (model/grid-model roster @olympus)
-          sections (when-let [cell (model/focused-cell grid)]
-                     (lens/observe (if lenses @lenses {}) (:cell/agent cell)))
-          current (cond-> (view/panels grid)
-                    sections
-                    (conj (view/focus-panel grid sections))
-                    transcript
-                    (conj (view/transcript-panel transcript))
-                    operator-room
-                    (conj (operator/panel
-                           (cond-> (or operator-snapshot {:requests [] :events []})
-                             operator-error (update :unavailable (fnil conj []) :snapshot)))))]
-      (swap! state assoc :model grid :panels current :lens-sections sections)
-      (refresh-renderers! state)
-      (presenter/broadcast! seat current))
-    (presenter/status seat)))
+    (render-locked! state)))
 
 (defn- navigate! [state f]
   (locking state
@@ -140,6 +179,221 @@
     (when (= :active (:lifecycle @state))
       (refresh-locked! state)))
   nil)
+
+(defn- request-flow-repaint!
+  "Queue one flow repaint the flow debounce from now. Events arriving while
+   one is queued are absorbed by it, so a burst of loop facts is one
+   delivery. Only the panels are rendered again: the roster is not polled."
+  [state]
+  (let [{:keys [executor flow-pending flow-debounce-ms]} @state]
+    (when (and executor flow-pending (compare-and-set! flow-pending false true))
+      (try
+        (.schedule ^ScheduledExecutorService executor
+                   ^Runnable (fn []
+                               (reset! flow-pending false)
+                               (try
+                                 (locking state
+                                   (when (and (= :active (:lifecycle @state))
+                                              (identical? executor (:executor @state)))
+                                     (render-locked! state)))
+                                 (catch Throwable _ nil)))
+                   (long (or flow-debounce-ms flow/default-debounce-ms)) TimeUnit/MILLISECONDS)
+        (catch java.util.concurrent.RejectedExecutionException _
+          (reset! flow-pending false))))))
+
+(defn- update-flow!
+  "Apply F to the follow of generation GEN, when it is still the current
+   one: an event from a follow that was replaced or closed is dropped."
+  [state gen f]
+  (swap! state (fn [s]
+                 (if (and (= :active (:lifecycle s)) (= gen (get-in s [:flow :gen])))
+                   (update s :flow f)
+                   s))))
+
+(defn- append-flow-event!
+  "Append EVENT to the follow of generation GEN when it is still the current
+   one and the event belongs to the followed agent. Answers true only when
+   the follow actually changed, so a foreign agent's event costs no repaint
+   (M5). Never takes the state lock."
+  [state gen event]
+  (let [changed? (volatile! false)]
+    (swap! state (fn [s]
+                   (if (and (= :active (:lifecycle s)) (= gen (get-in s [:flow :gen])))
+                     (let [f (:flow s)
+                           f' (flow/append f event)]
+                       (when (not= f f') (vreset! changed? true))
+                       (assoc s :flow f'))
+                     s)))
+    @changed?))
+
+(defn- on-flow-event!
+  "The subscriber handed to the flow port for the follow of generation GEN.
+   It never throws into the loop and never takes the state lock: it records
+   the event and, only when the follow changed, asks for a coalesced repaint
+   (M5)."
+  [state gen event]
+  (try
+    (when (append-flow-event! state gen event)
+      (request-flow-repaint! state))
+    (catch Throwable _ nil))
+  nil)
+
+(defn- flow-key
+  "Subscription key of the follow of generation GEN on STATE."
+  [state gen]
+  (keyword "hive-olympus.addon" (str "flow-" (System/identityHashCode state) "-" gen)))
+
+(defn- release-follow!
+  "Unsubscribe the current follow, if any. Returns the port's answer or nil."
+  [state]
+  (let [{:keys [flow flow-port]} @state]
+    (when flow
+      (when-let [unsub (:unsubscribe! flow-port)]
+        (try (unsub (flow-key state (:gen flow)))
+             (catch Throwable t {:error (or (ex-message t) (str t))}))))))
+
+(defn- repaint!
+  "Render now under the lock, when active."
+  [state]
+  (locking state
+    (when (= :active (:lifecycle @state))
+      (render-locked! state))))
+
+(defn- follow!
+  "Follow AGENT-ID: subscribe to its loop, seed the panel from its recent
+   ring, and paint olympus/flow. Replaces a follow already open. Every
+   failure is painted in the panel and answered as {:error ...}. Holds the
+   state lock so two follows cannot interleave; the subscriber itself never
+   takes it."
+  [state agent-id]
+  (cond
+    (str/blank? (str agent-id)) {:error "name an agent to follow"}
+    (not= :active (:lifecycle @state)) {:error "olympus is not running"}
+    :else
+    (locking state
+      (release-follow! state)
+      (let [{:keys [flow-port flow-max-events] gen :flow-gen} (swap! state update :flow-gen (fnil inc 0))
+            fresh (flow/follow-state agent-id gen flow-max-events)
+            missing (or (flow/port-error flow-port :subscribe!) (flow/port-error flow-port :recent))
+            ask (fn [f] (try (f) (catch Throwable t {:error (or (ex-message t) (str t))})))]
+        (swap! state assoc :flow (cond-> fresh missing (assoc :error missing)))
+        (if missing
+          (do (repaint! state) {:error missing :following agent-id :panel view/flow-panel-id})
+          (let [sub (ask #((:subscribe! flow-port) (flow-key state gen)
+                                                   (fn [e] (on-flow-event! state gen e))))
+                recent (when-not (:error sub) (ask #((:recent flow-port) agent-id flow-max-events)))
+                error (or (:error sub) (when (map? recent) (:error recent)))]
+            (update-flow! state gen (fn [f]
+                                      (cond-> f
+                                        (sequential? recent) (flow/seed recent)
+                                        error (assoc :error error))))
+            (repaint! state)
+            (cond-> {:following agent-id
+                     :panel view/flow-panel-id
+                     :subscribed? (not (:error sub))
+                     :events (count (get-in @state [:flow :events]))}
+              error (assoc :error error))))))))
+
+(defn- unfollow!
+  "Stop following: unsubscribe and close olympus/flow."
+  [state]
+  (let [was (get-in @state [:flow :agent-id])
+        answer (release-follow! state)]
+    (swap! state dissoc :flow)
+    (repaint! state)
+    (cond-> {:unfollowed was :panel view/flow-panel-id :closed? true}
+      (:error answer) (assoc :error (:error answer)))))
+
+(defn- roster-project
+  "The project the roster places AGENT-ID in, or nil when the roster does not
+   place it. Read from the last observed roster, so it needs no extra call."
+  [state agent-id]
+  (some (fn [a] (when (= agent-id (:agent/id a)) (:agent/project a)))
+        (:roster @state)))
+
+(defn- caller-project
+  "The project the roster places ORIGIN's principal in, or nil. Only an
+   :agent caller is scoped; a coordinator or a human is unscoped."
+  [state origin]
+  (when (= :agent (:origin/kind origin))
+    (roster-project state (:origin/principal origin))))
+
+(defn- audit-say!
+  "One audit line per say: who, to whom, how many characters, and the result.
+   Best-effort -- an audit that failed must never fail the say."
+  [origin agent-id chars result]
+  (try
+    (log/info "olympus-say"
+              {:origin (:origin/kind origin)
+               :principal (:origin/principal origin)
+               :target agent-id
+               :chars chars
+               :sent? (boolean (:sent? result))
+               :reason (:reason result)})
+    (catch Throwable _ nil))
+  nil)
+
+(defn- say!
+  "Send TEXT to AGENT-ID's running loop through the flow port, attributed to
+   ORIGIN, a structured {:origin/kind :human|:agent|:coordinator
+   :origin/principal str} STAMPED BY THE CALLER'S LAYER (the MCP handler reads
+   the host caller; the vessel layer names itself) and never read from caller
+   text. The addressed agent becomes the followed one, so the reply is on
+   screen, and the sent message is painted at once, pending the loop's own
+   echo. A refusal is painted too and answered as {:sent? false}.
+
+   Scope (H1e): the target must lie in the caller's project (an agent
+   principal) or the caller must be unscoped (a coordinator or a human);
+   ALLOW-CROSS-PROJECT? lifts that, and is honoured only for a :human origin,
+   so no agent can reach past its own project. One audit line per say."
+  [state {:keys [agent-id text origin allow-cross-project?]}]
+  (let [text (some-> text str str/trim)
+        chars (count (str text))
+        cross? (and allow-cross-project? (= :human (:origin/kind origin)))
+        refuse (fn [r] (audit-say! origin agent-id chars r) r)]
+    (cond
+      (str/blank? (str agent-id))
+      (refuse {:sent? false :reason :no-agent :error "name an agent to speak to"})
+
+      (str/blank? text)
+      (refuse {:sent? false :reason :blank-text :error "say what: the message is blank"})
+
+      (not (origin/valid-origin? origin))
+      (refuse {:sent? false :reason :no-origin
+               :error "say needs a host-stamped origin; this caller carries none"})
+
+      (and (not cross?)
+           (not (origin/in-scope? (caller-project state origin)
+                                  (roster-project state agent-id))))
+      (refuse {:sent? false :reason :out-of-scope
+               :error (str "target " agent-id " is outside the caller's project; "
+                           "only a human may set :cross-project")})
+
+      :else
+      (do
+        (when-not (= agent-id (get-in @state [:flow :agent-id]))
+          (follow! state agent-id))
+        (let [port (:flow-port @state)
+              ;; Read the generation BEFORE the send (L3): a concurrent focus
+              ;; that moves the follow mid-send bumps it, so the sent line is
+              ;; dropped rather than painted into another agent's panel.
+              gen (get-in @state [:flow :gen])
+              from (:origin/principal origin)
+              at (System/currentTimeMillis)
+              answer (if-let [missing (flow/port-error port :say!)]
+                       {:sent? false :error missing}
+                       (try ((:say! port) {:agent-id agent-id :text text :origin origin})
+                            (catch Throwable t {:sent? false :error (or (ex-message t) (str t))})))
+              answer (if (and (map? answer) (contains? answer :sent?))
+                       answer
+                       (assoc (if (map? answer) answer {}) :sent? false))]
+          (update-flow! state gen
+                        (fn [f]
+                          (if (:sent? answer)
+                            (-> (flow/sent f text from at) (dissoc :notice))
+                            (assoc f :notice (flow/refusal-text answer)))))
+          (repaint! state)
+          (refuse (assoc answer :agent-id agent-id :from from :panel view/flow-panel-id)))))))
 
 (defn- daemon-factory []
   (reify ThreadFactory
@@ -203,6 +457,12 @@
           (reset! state {:lifecycle :active
                          :roster-fn (roster-fn-of config warn!)
                          :transcript-port (transcript-port-of config)
+                         :flow-port (flow-port-of config)
+                         :flow-max-events (long (or (:olympus/flow-max-events config)
+                                                    flow/default-max-events))
+                         :flow-debounce-ms (long (or (:olympus/flow-debounce-ms config)
+                                                     flow/default-debounce-ms))
+                         :flow-pending (atom false)
                          :olympus (atom model/initial-state)
                          :seat seat
                          :lenses (lens/create)
@@ -240,6 +500,7 @@
 
 (defn- stop! [state]
   (let [^ScheduledExecutorService executor (:executor @state)]
+    (release-follow! state)
     (when-let [close (:close-push @state)] (close))
     (when-let [source (:renderer-source @state)]
       (remove-watch source (:renderer-watch @state)))
@@ -292,11 +553,20 @@
 
 (defn- viewport-ops
   "The observer's own operations on STATE: move the focus, move the tab,
-   re-poll, open and close the transcript. Both the hooks and the `olympus`
-   tool are built from this one map, so the two surfaces cannot drift apart."
+   re-poll, open and close the transcript, follow and unfollow one agent's
+   live loop. Both the hooks and the `olympus` tool are built from this one
+   map, so the two surfaces cannot drift apart. Focusing another agent while
+   one is followed moves the follow with it."
   [state]
   {:focus! (fn [agent-id]
-             (navigate! state (fn [st agents] (model/focus st agents agent-id))))
+             (let [st (navigate! state (fn [st agents] (model/focus st agents agent-id)))
+                   followed (get-in @state [:flow :agent-id])
+                   focused (:focus st)]
+               (when (and followed focused (not= followed focused))
+                 (follow! state focused))
+               st))
+   :follow! (fn [agent-id] (follow! state agent-id))
+   :unfollow! (fn [] (unfollow! state))
    :next-tab! (fn [] (navigate! state (fn [st _] (model/next-tab st (tab-count state)))))
    :prev-tab! (fn [] (navigate! state (fn [st _] (model/prev-tab st (tab-count state)))))
    :refresh! (fn [] (locking state
@@ -305,6 +575,15 @@
    :transcript! (fn [params] (show-transcript! state :conversation params))
    :search! (fn [params] (show-transcript! state :search params))
    :close-transcript! (fn [] (close-transcript! state))})
+
+(defn- speak-ops
+  "The one write an observer may make: a message into an agent's running
+   loop. Kept apart from `viewport-ops` so the read-only `olympus` tool can
+   never reach it; the `olympus-say` tool and the :olympus/say! hook are
+   built from this map. MSG carries a host-stamped :origin, never a free
+   :from: a caller that names none is refused."
+  [state]
+  {:say! (fn [msg] (say! state msg))})
 
 (defrecord OlympusAddon [state seed]
   notify/INotify
@@ -332,7 +611,8 @@
   (shutdown! [_] (stop! state))
   (tools [_]
     (if (= :active (:lifecycle @state))
-      [(olympus-tool/tool state (viewport-ops state))]
+      [(olympus-tool/tool state (viewport-ops state))
+       (olympus-tool/say-tool state (speak-ops state))]
       []))
   (schema-extensions [_] [])
   (health [_]
@@ -366,7 +646,8 @@
   (excluded-tools [_] #{})
   (hooks [_]
     (if (= :active (:lifecycle @state))
-      (let [{:keys [focus! next-tab! prev-tab! refresh!]} (viewport-ops state)]
+      (let [{:keys [focus! next-tab! prev-tab! refresh! follow! unfollow!]} (viewport-ops state)
+            {:keys [say!]} (speak-ops state)]
         {:olympus/register-presenter! (fn [id target] (register-presenter! state id target))
          :olympus/unregister-presenter! (fn [id] (unregister-presenter! state id))
          :olympus/register-lens! (fn [id lens] (register-lens! state id lens))
@@ -383,7 +664,10 @@
          :olympus/refresh! refresh!
          :olympus/focus! focus!
          :olympus/next-tab! next-tab!
-         :olympus/prev-tab! prev-tab!})
+         :olympus/prev-tab! prev-tab!
+         :olympus/follow! follow!
+         :olympus/unfollow! unfollow!
+         :olympus/say! say!})
       {})))
 
 (defn addon-ctor

@@ -1,15 +1,20 @@
 (ns hive-olympus.tool
-  "The observer's surface: one `olympus` tool over the running core.
+  "The observer's surface: the `olympus` tool over the running core, and
+   the separate `olympus-say` tool.
 
    Olympus already paints the grid into whatever vessel is mounted. This is
    how a caller ASKS instead of watching: which agents exist, what one of
-   them has actually been doing, and which one the panels should zoom into.
+   them has actually been doing, which one the panels should zoom into, and
+   whose loop the flow panel should follow live.
 
-   Everything here reads the core's own state. The only writes are to the
-   observer's viewport -- which agent is focused, which tab is shown -- and
-   never to an agent. Least privilege: an observer observes."
+   Everything `olympus` does reads the core's own state. Its only writes are
+   to the observer's viewport -- which agent is focused, which tab is shown,
+   which loop is followed -- and never to an agent. Least privilege: an
+   observer observes. Speaking to an agent is `olympus-say`, a tool of its
+   own, so a harness that mounts only `olympus` cannot speak."
   (:require [clojure.string :as str]
-            [hive-olympus.model :as model]))
+            [hive-olympus.model :as model]
+            [hive-olympus.origin :as origin]))
 
 (def default-activity-limit
   "How many log lines `activity` answers when the caller names no limit."
@@ -115,10 +120,16 @@
   (cond-> (assoc extra :agent-id (:agent/id agent))
     (present (:agent/project agent)) (assoc :project-id (:agent/project agent))))
 
+(def commands
+  "Every command of the read-only `olympus` tool, in the order they are listed."
+  ["agents" "activity" "transcript" "search" "watch" "unwatch" "close-transcript"
+   "follow" "unfollow" "next-tab" "prev-tab" "refresh" "panels"])
+
 (defn answer
   "Run COMMAND against the core. STATE is the core's state atom and NAV the
    viewport operations {:focus! :next-tab! :prev-tab! :refresh! :transcript!
-   :search! :close-transcript!}. Returns the answer map, or {:error ...}."
+   :search! :close-transcript! :follow! :unfollow!}. Returns the answer map,
+   or {:error ...}."
   [state nav {:keys [command agent status limit query role]}]
   (let [snapshot #(deref state)
         with-agent (fn [f]
@@ -150,6 +161,12 @@
       "close-transcript" (do ((:close-transcript! nav))
                              {:panel "olympus/transcript" :closed? true})
 
+      "follow" (with-agent
+                 (fn [a]
+                   (assoc ((:follow! nav) (:agent/id a)) :agent (agent-row a))))
+
+      "unfollow" ((:unfollow! nav))
+
       "next-tab" (let [st ((:next-tab! nav))]
                    {:tab (inc (or (:tab st) 0)) :tabs (count (:grid/tabs (:model (snapshot))))})
 
@@ -164,8 +181,18 @@
                               (:panels (snapshot)))}
 
       {:error (str "unknown command: " (pr-str command))
-       :commands ["agents" "activity" "transcript" "search" "watch" "unwatch"
-                  "close-transcript" "next-tab" "prev-tab" "refresh" "panels"]})))
+       :commands commands})))
+
+(defn- mcp-result
+  "RESULT as MCP content, flagged as an error when it carries one."
+  [result]
+  (cond-> {:content [{:type "text" :text (pr-str result)}]}
+    (:error result) (assoc :isError true)))
+
+(defn- param-reader
+  "A reader of PARAMS accepting the string keys the host sends and keywords."
+  [params]
+  (fn [k] (or (get params (name k)) (get params k))))
 
 (defn tool
   "The `olympus` tool-def over the core's STATE atom and NAV viewport ops."
@@ -181,15 +208,16 @@
         "transcript and search also paint the olympus/transcript panel, so the answer is on screen as well as here. "
         "watch: zoom the panels into one agent and answer its activity. unwatch: close the zoom. "
         "close-transcript: close the transcript panel. "
+        "follow: paint one agent's loop live in the olympus/flow panel (turns, model text, tool calls and results, "
+        "incoming messages) as it runs; unfollow: close it. "
         "next-tab/prev-tab: move the grid. refresh: re-poll now. panels: what the vessel is currently showing. "
-        "Read-only: it moves your own view, never an agent.")
+        "Read-only: it moves your own view, never an agent. Speaking to an agent is the separate olympus-say tool.")
    :inputSchema
    {:type "object"
     :properties {"command" {:type "string"
-                            :enum ["agents" "activity" "transcript" "search" "watch" "unwatch"
-                                   "close-transcript" "next-tab" "prev-tab" "refresh" "panels"]}
+                            :enum commands}
                  "agent" {:type "string"
-                          :description "[activity|transcript|search|watch] agent id or name; a unique substring is enough"}
+                          :description "[activity|transcript|search|watch|follow] agent id or name; a unique substring is enough"}
                  "query" {:type "string"
                           :description "[search] what to look for in the transcript"}
                  "role" {:type "string"
@@ -201,15 +229,76 @@
     :required ["command"]}
    :handler
    (fn [params]
-     (let [get* (fn [k] (or (get params (name k)) (get params k)))
-           result (try
-                    (answer state nav {:command (some-> (get* :command) str)
-                                       :agent (get* :agent)
-                                       :status (get* :status)
-                                       :query (get* :query)
-                                       :role (get* :role)
-                                       :limit (some-> (get* :limit) long)})
-                    (catch Throwable t
-                      {:error (or (ex-message t) (str t))}))]
-       (cond-> {:content [{:type "text" :text (pr-str result)}]}
-         (:error result) (assoc :isError true))))})
+     (let [get* (param-reader params)]
+       (mcp-result
+        (try
+          (answer state nav {:command (some-> (get* :command) str)
+                             :agent (get* :agent)
+                             :status (get* :status)
+                             :query (get* :query)
+                             :role (get* :role)
+                             :limit (some-> (get* :limit) long)})
+          (catch Throwable t
+            {:error (or (ex-message t) (str t))})))))})
+
+(defn say-answer
+  "Send MESSAGE to the agent of the core's roster NEEDLE names, through
+   SPEAK's :say!. The agent is resolved like every other command, so an
+   ambiguous needle refuses before anything is sent. The origin is STAMPED
+   FROM THE HOST CALLER (never from a caller-supplied :from): a ling caller
+   is :agent, a coordinator session :coordinator, and this path is NEVER
+   :human. A caller the context cannot identify is refused with a named
+   error. CROSS-PROJECT? lifts the project scope, and is honoured only for a
+   :human origin (which this path never produces). Answers {:sent? ...}."
+  [state speak {:keys [agent message cross-project?]}]
+  (let [{a :agent :as r} (resolve-agent (:roster @state) agent)
+        origin (origin/current-caller-origin)]
+    (cond
+      (not a) (assoc r :sent? false :reason :unknown-agent)
+      (not (present (some-> message str))) {:sent? false :reason :blank-text
+                                            :error "say what: :message is blank"}
+      (nil? origin) {:sent? false :reason :no-origin
+                     :error "say needs an identified caller; this tool call carries none"}
+      :else (assoc ((:say! speak) (cond-> {:agent-id (:agent/id a) :text (str message)
+                                           :origin origin}
+                                    cross-project? (assoc :allow-cross-project? true)))
+                   :agent (agent-row a)))))
+
+(defn say-tool
+  "The `olympus-say` tool-def: the one write an observer may make, a message
+   into an agent's running loop. A separate tool from `olympus` so least
+   privilege stays expressible: a harness that mounts only `olympus` cannot
+   speak. SPEAK is {:say! (fn [{:agent-id :text :from}])}."
+  [state speak]
+  {:name "olympus-say"
+   :description
+   (str "Speak to a running agent: queue MESSAGE for its loop, injected as a user message at its next turn "
+        "boundary. The origin is stamped from the calling agent or coordinator session, never from the text, "
+        "so a ling is marked as an agent and can never pose as a human. The target must lie in the caller's "
+        "project; cross-project=true is honoured only for a human caller, so an agent cannot reach past its "
+        "own project. The message is painted at once in the olympus/flow panel, which then follows that agent, "
+        "so its reply is on screen. "
+        "Answers {:sent? true} or {:sent? false :reason ...} (unknown agent, not running, blank message, "
+        "no identified caller, out of scope).")
+   :inputSchema
+   {:type "object"
+    :properties {"command" {:type "string" :enum ["say"]}
+                 "agent" {:type "string"
+                          :description "agent id or name; a unique substring is enough"}
+                 "message" {:type "string"
+                            :description "what to tell the agent"}
+                 "cross-project" {:type "boolean"
+                                  :description "reach an agent outside your project; honoured only for a human caller"}}
+    :required ["command" "agent" "message"]}
+   :handler
+   (fn [params]
+     (let [get* (param-reader params)
+           command (some-> (get* :command) str)]
+       (mcp-result
+        (try
+          (if (= "say" command)
+            (say-answer state speak {:agent (get* :agent) :message (get* :message)
+                                     :cross-project? (get* :cross-project)})
+            {:error (str "unknown command: " (pr-str command)) :commands ["say"]})
+          (catch Throwable t
+            {:sent? false :error (or (ex-message t) (str t))})))))})

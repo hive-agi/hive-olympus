@@ -32,7 +32,9 @@
             {:block/type :para :tone :info
              :text "Least privilege. Requests cascade agent -> parent -> human. Silence grants nothing."}
             {:block/type :para :tone :muted
-             :text "Read-only observation. Human questions: use hivemind respond with the original request ID. Agent questions: reply through the originating conversation."}]
+             :text "Read-only observation. Human questions: use hivemind respond with the original request ID. Agent questions: reply through the originating conversation."}
+            {:block/type :para :tone :muted
+             :text "To watch one agent's loop live, olympus follow opens the olympus/flow panel. To speak to a running agent, olympus-say queues a message for its next turn, marked as from a human; it grants nothing and answers no pending question."}]
            (when (seq unavailable)
              [{:block/type :para :tone :warn
                :text (str "Sources unavailable: " (str/join ", " (map name unavailable)))}])

@@ -1,6 +1,20 @@
 (ns hive-olympus.test-support
   "IAddon stubs and roster fixtures shared by the boundary tests."
-  (:require [hive-addon.protocol :as addon]))
+  (:require [hive-addon.protocol :as addon]
+            [hive-spi.swarm.ports.agent-context :as agent-context]))
+
+(defn install-caller!
+  "Install the host's agent context so the tool call in flight has CALLER-ID
+   as its caller (and AGENT-ID as its agent), returning a fn that clears it.
+   This is the real seam the MCP handler reads, not a redefinition."
+  [caller-id & [agent-id]]
+  (agent-context/set-agent-context!
+   (reify agent-context/IAgentCallContext
+     (current-agent-id [_] agent-id)
+     (current-directory [_] nil)
+     agent-context/ICallerIdContext
+     (-current-caller-id [_] caller-id)))
+  (fn [] (agent-context/clear-agent-context!)))
 
 (defrecord StubAddon [id hook-map]
   addon/IAddon

@@ -147,10 +147,11 @@
    [:doc/blocks [:vector Block]]])
 
 (def PanelId
-  "A grid tab, the focus zoom, or the operator room."
+  "A grid tab, the focus zoom, the transcript, the live flow of one agent,
+   or the operator room."
   [:re {:gen/schema [:int {:min 1 :max 99}]
         :gen/fmap #(str "olympus/tab-" %)}
-   #"^olympus/(tab-[1-9][0-9]*|focus|operator)$"])
+   #"^olympus/(tab-[1-9][0-9]*|focus|transcript|flow|operator)$"])
 
 (def ShowPanel
   [:map
@@ -191,3 +192,53 @@
 
 (def LensSections
   [:vector {:gen/max 4} LensSection])
+
+(def FlowKind
+  "What happened in the loop. The kinds are hive-agent.flow's, restated
+   without depending on hive-agent. OPEN on purpose: hive-agent may add a
+   kind, and an instrumented render must tolerate one rather than throw and
+   stop every panel (M6). The known kinds are the ones this view renders by
+   name; anything else is shown as a plain row."
+  [:or
+   [:enum :turn-started :llm-request :llm-response :tool-requested :tool-completed
+    :message-in :message-delivered :message-dropped :outcome]
+   :keyword])
+
+(def FlowEvent
+  "One loop fact of one agent, as hive-agent.flow pushes it. Open on purpose
+   (M6): a kind's own fields ride beside the common ones, the view reads only
+   what it knows, and a key hive-agent adds does not fail the schema.
+   :flow/pending? marks a message Olympus sent and painted before the loop
+   echoed it. :flow/successor-id names the run that continues a parked one
+   (M4)."
+  [:map {:closed false}
+   [:flow/agent-id AgentId]
+   [:flow/kind FlowKind]
+   [:flow/run-id {:optional true} [:maybe :string]]
+   [:flow/model {:optional true} [:maybe :string]]
+   [:flow/attempt {:optional true} [:maybe nat-int?]]
+   [:flow/call-id {:optional true} [:maybe :string]]
+   [:flow/thinking {:optional true} [:maybe :string]]
+   [:flow/turn {:optional true} [:maybe nat-int?]]
+   [:flow/at {:optional true} [:maybe nat-int?]]
+   [:flow/text {:optional true} [:maybe :string]]
+   [:flow/chars {:optional true} [:maybe nat-int?]]
+   [:flow/tool {:optional true} [:maybe :string]]
+   [:flow/tools {:optional true} [:maybe [:sequential :string]]]
+   [:flow/args {:optional true} [:maybe :string]]
+   [:flow/error? {:optional true} [:maybe :boolean]]
+   [:flow/from {:optional true} [:maybe [:or :string :keyword]]]
+   [:flow/status {:optional true} :any]
+   [:flow/successor-id {:optional true} [:maybe :string]]
+   [:flow/pending? {:optional true} :boolean]])
+
+(def Flow
+  "What the flow panel shows: the followed agent, its bounded events oldest
+   first, how many were dropped to stay in bound, the last error the port
+   answered and the last notice (a refused message), if any."
+  [:map
+   [:agent-id AgentId]
+   [:events [:vector {:gen/max 6} FlowEvent]]
+   [:dropped {:optional true} nat-int?]
+   [:error {:optional true} [:maybe :string]]
+   [:notice {:optional true} [:maybe :string]]])
