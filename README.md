@@ -217,3 +217,19 @@ clojure -T:build changelog       # what the next release notes will say
 ```
 
 MIT licensed.
+
+<!-- addon-links:start -->
+## Connected addons
+
+These addons build on it:
+
+- [hive-dirge](https://github.com/hive-agi/hive-dirge): Hive side of the dirge integration: portable IAddons that dirge loads under clojurust (cljrs), plus the hive.dirge.host vessel target. Clojure/cljc, MIT.
+- [hive-olympus-deepseek](https://github.com/hive-agi/hive-olympus-deepseek): Olympus in the DeepSeek Harness: a manifest-only hive-olympus harness brick over hive.deepseek
+- [hive-olympus-emacs](https://github.com/hive-agi/hive-olympus-emacs): Olympus in Emacs: a manifest-only hive-olympus harness brick, elisp through hive.emacs's eval port
+- [hive-olympus-universe](https://github.com/hive-agi/hive-olympus-universe): Olympus on the hive-universe canvas: a manifest-only hive-olympus harness brick, one utterance per tab
+- [hive-olympus-vim](https://github.com/hive-agi/hive-olympus-vim): Olympus in Vim: a manifest-only hive-olympus harness brick over hive.vim
+- [hive-olympus-vscode](https://github.com/hive-agi/hive-olympus-vscode): Olympus in VS Code: a manifest-only hive-olympus harness brick over hive.vscode's vessel target
+- [hive-repl-olympus](https://github.com/hive-agi/hive-repl-olympus): hive-repl lens for Olympus: an agent's REPL sessions, JVMs and recent evals when it is focused
+
+The [whole graph](https://github.com/hive-agi/.github/blob/main/skills/hive-addons/references/graph.md) shows how all hive addons connect.
+<!-- addon-links:end -->
