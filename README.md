@@ -1,7 +1,13 @@
 # hive-olympus
 
+<!-- hive-badges -->
+
 [![Clojars Project](https://img.shields.io/clojars/v/io.github.hive-agi/hive-olympus.svg)](https://clojars.org/io.github.hive-agi/hive-olympus)
+[![cljdoc](https://cljdoc.org/badge/io.github.hive-agi/hive-olympus)](https://cljdoc.org/d/io.github.hive-agi/hive-olympus/CURRENT)
 [![release](https://github.com/hive-agi/hive-olympus/actions/workflows/release.yml/badge.svg)](https://github.com/hive-agi/hive-olympus/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+
+<!-- /hive-badges -->
 
 ```clojure
 io.github.hive-agi/hive-olympus {:mvn/version "RELEASE"}
